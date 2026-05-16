@@ -344,6 +344,10 @@ The following implementation-specific options are available:\n\
 -X showrefcount: output the total reference count and number of used\n\
          memory blocks when the program finishes or after each statement in\n\
          the interactive interpreter; only works on debug builds\n\
+-X simd=NAME: force a SIMD backend for hot paths (e.g. avx512, avx2, neon,\n\
+         sve2, none, auto). Aliases or full names (x86_avx512bwvl) accepted;\n\
+         backend must be both compiled in and supported by the running CPU.\n\
+         Also PYTHONSIMD\n\
 -X thread_inherit_context=[0|1]: enable (1) or disable (0) threads inheriting\n\
          context vars by default; enabled by default in the free-threaded\n\
          build and disabled otherwise; also PYTHON_THREAD_INHERIT_CONTEXT\n\

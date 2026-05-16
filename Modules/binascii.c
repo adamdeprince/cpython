@@ -59,6 +59,7 @@
 
 #include "Python.h"
 #include "pycore_long.h"          // _PyLong_DigitValue
+#include "pycore_simd.h"          // _Py_SIMD.codec dispatch
 #include "pycore_strhex.h"        // _Py_strhex_bytes_with_sep()
 #ifdef USE_ZLIB_CRC32
 #  include "zlib.h"
@@ -404,6 +405,32 @@ binascii_a2b_base64_impl(PyObject *module, Py_buffer *data, int strict_mode)
     int quad_pos = 0;
     unsigned char leftchar = 0;
     int pads = 0;
+
+    /* SIMD fast path: decode a clean leading prefix (no whitespace, no
+     * padding) via the dispatched kernel.  We bail out of the prefix one
+     * group early if that group contains '=' so the scalar state machine
+     * sees the padding from a clean slate. */
+    if (ascii_len >= 64) {
+        Py_ssize_t safe = (Py_ssize_t)(ascii_len & ~(size_t)3);
+        if (safe > 0
+            && (ascii_data[safe - 1] == BASE64_PAD
+                || ascii_data[safe - 2] == BASE64_PAD)) {
+            safe -= 4;
+        }
+        if (safe >= 32) {
+            Py_ssize_t decoded = _Py_SIMD.codec.b64_decode(
+                ascii_data, safe, bin_data);
+            if (decoded > 0) {
+                /* Success — advance over the cleanly-decoded prefix. */
+                bin_data    += decoded;
+                ascii_data  += safe;
+                ascii_len   -= (size_t)safe;
+            }
+            /* On -1 (whitespace or invalid char hit) the scalar loop
+             * runs the full input from the unchanged pointers. */
+        }
+    }
+
     for (size_t i = 0; i < ascii_len; i++) {
         unsigned char this_ch = ascii_data[i];
 
@@ -565,6 +592,18 @@ binascii_b2a_base64_impl(PyObject *module, Py_buffer *data, int newline)
     ascii_data = _PyBytesWriter_Alloc(&writer, out_len);
     if (ascii_data == NULL)
         return NULL;
+
+    /* SIMD fast path: encode all complete 3-byte groups via the dispatched
+     * kernel.  Scalar state machine below then handles the 0-2 byte tail
+     * (with padding) plus the optional newline. */
+    if (bin_len >= 64) {
+        Py_ssize_t simd_bytes = bin_len - (bin_len % 3);
+        Py_ssize_t groups = _Py_SIMD.codec.b64_encode(
+            bin_data, simd_bytes, ascii_data);
+        ascii_data += groups * 4;
+        bin_data   += groups * 3;
+        bin_len    -= groups * 3;
+    }
 
     for( ; bin_len > 0 ; bin_len--, bin_data++ ) {
         /* Shift the data into our buffer */
@@ -919,25 +958,22 @@ binascii_a2b_hex_impl(PyObject *module, Py_buffer *hexstr)
         return NULL;
     retbuf = PyBytes_AS_STRING(retval);
 
-    for (i=j=0; i < arglen; i += 2) {
-        unsigned int top = _PyLong_DigitValue[Py_CHARMASK(argbuf[i])];
-        unsigned int bot = _PyLong_DigitValue[Py_CHARMASK(argbuf[i+1])];
-        if (top >= 16 || bot >= 16) {
-            state = get_binascii_state(module);
-            if (state == NULL) {
-                return NULL;
-            }
-            PyErr_SetString(state->Error,
-                            "Non-hexadecimal digit found");
-            goto finally;
+    /* Dispatched SIMD hex decode.  Returns -1 on success or the byte
+     * offset of the first non-hex char on failure. */
+    Py_ssize_t bad = _Py_SIMD.codec.hex_decode(
+        (const uint8_t *)argbuf, arglen, (uint8_t *)retbuf);
+    if (bad >= 0) {
+        state = get_binascii_state(module);
+        if (state == NULL) {
+            Py_DECREF(retval);
+            return NULL;
         }
-        retbuf[j++] = (top << 4) + bot;
+        PyErr_SetString(state->Error, "Non-hexadecimal digit found");
+        Py_DECREF(retval);
+        return NULL;
     }
+    (void)i; (void)j;
     return retval;
-
-  finally:
-    Py_DECREF(retval);
-    return NULL;
 }
 
 /*[clinic input]

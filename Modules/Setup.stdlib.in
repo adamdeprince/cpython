@@ -43,6 +43,7 @@
 @MODULE__RANDOM_TRUE@_random _randommodule.c
 @MODULE__REMOTE_DEBUGGING_TRUE@_remote_debugging _remote_debugging_module.c
 @MODULE__STRUCT_TRUE@_struct _struct.c
+@MODULE__SWISSSET_TRUE@_swissset _swissset/_swissset.c _swissset/swisstable.c _swissset/swisstable_generic.c _swissset/swisstable_x86_sse2.c _swissset/swisstable_x86_avx2.c
 
 # build supports subinterpreters
 @MODULE__INTERPRETERS_TRUE@_interpreters _interpretersmodule.c

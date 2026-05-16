@@ -34,6 +34,7 @@
 #include "pycore_pyerrors.h"      // _PyErr_ChainExceptions1()
 #include "pycore_pylifecycle.h"   // _PyInterpreterConfig_InitFromDict()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
+#include "pycore_simd.h"          // _Py_SIMD.ascii.find_first_nonascii
 #include "pycore_unicodeobject.h" // _PyUnicode_TransformDecimalAndSpaceToASCII()
 
 #include "clinic/_testinternalcapi.c.h"
@@ -2488,7 +2489,111 @@ _pyerr_setkeyerror(PyObject *self, PyObject *arg)
 }
 
 
+/* Dispatch-overhead microbenchmarks for find_first_nonascii.
+ *
+ * Two entry points doing the same work N times in a tight C loop, with
+ * identical Python-side overhead.  The difference between them is
+ * exactly the dispatch indirect-call cost (load _Py_SIMD.ascii fn ptr,
+ * call through it) vs. a direct call to the resolved symbol.
+ *
+ * - mode 0: inline size_t-at-a-time scan, what the pre-SIMD-dispatch
+ *   code would have looked like after GCC inlining (best case).
+ * - mode 1: current production path through
+ *   `_Py_SIMD.ascii.find_first_nonascii` (load fn ptr, indirect call).
+ *
+ * (A "direct symbol call to _PySimd_find_first_nonascii_generic" mode
+ * would also be interesting, but the SIMD kernel symbols use hidden
+ * ELF visibility and aren't exported from libpython.)
+ *
+ * Returns total ns for the loop.  Divide by iters in Python to get
+ * per-call cost. */
+
+#if SIZEOF_SIZE_T == 8
+#  define _BENCH_ASCII_MASK 0x8080808080808080ULL
+#else
+#  define _BENCH_ASCII_MASK 0x80808080U
+#endif
+
+static inline Py_ssize_t
+ffna_inline(const uint8_t *src, Py_ssize_t n)
+{
+    Py_ssize_t i = 0;
+    while (i + (Py_ssize_t)sizeof(size_t) <= n) {
+        size_t v;
+        memcpy(&v, src + i, sizeof(size_t));
+        v &= _BENCH_ASCII_MASK;
+        if (v) {
+            return i + (__builtin_ctzll((unsigned long long)v) - 7) / 8;
+        }
+        i += (Py_ssize_t)sizeof(size_t);
+    }
+    while (i < n) {
+        if (src[i] & 0x80) return i;
+        i++;
+    }
+    return n;
+}
+
+static PyObject *
+simd_bench_ffna(PyObject *module, PyObject *args)
+{
+    Py_buffer buf;
+    Py_ssize_t iters;
+    int mode;
+    if (!PyArg_ParseTuple(args, "y*ni", &buf, &iters, &mode)) {
+        return NULL;
+    }
+    const uint8_t *p = (const uint8_t *)buf.buf;
+    Py_ssize_t n = buf.len;
+    Py_ssize_t total = 0;
+
+    PyTime_t t0;
+    PyTime_PerfCounterRaw(&t0);
+
+    if (mode == 0) {
+        for (Py_ssize_t i = 0; i < iters; i++) {
+            total += ffna_inline(p, n);
+        }
+    }
+    else {  /* mode 1: dispatched */
+        for (Py_ssize_t i = 0; i < iters; i++) {
+            total += _Py_SIMD.ascii.find_first_nonascii(p, n);
+        }
+    }
+
+    PyTime_t t1;
+    PyTime_PerfCounterRaw(&t1);
+
+    PyBuffer_Release(&buf);
+
+    /* Return (total_ns, total_sum) — total_sum prevents the compiler
+     * from optimizing the loop away. */
+    return Py_BuildValue("(LL)", (long long)(t1 - t0), (long long)total);
+}
+
+
+/* Direct exposure of the SIMD utf8_validate dispatch entry — for
+ * cross-backend correctness tests and standalone benchmarking. */
+static PyObject *
+simd_utf8_validate(PyObject *module, PyObject *arg)
+{
+    Py_buffer buf;
+    if (PyObject_GetBuffer(arg, &buf, PyBUF_SIMPLE) < 0) {
+        return NULL;
+    }
+    Py_ssize_t r = _Py_SIMD.ascii.utf8_validate(
+        (const uint8_t *)buf.buf, buf.len);
+    PyBuffer_Release(&buf);
+    return PyLong_FromSsize_t(r);
+}
+
+
 static PyMethodDef module_functions[] = {
+    {"simd_bench_ffna", simd_bench_ffna, METH_VARARGS,
+     "(buf, iters, mode) -> (total_ns, sum). "
+     "mode: 0=inline size_t scan, 1=dispatched."},
+    {"simd_utf8_validate", simd_utf8_validate, METH_O,
+     "buf -> -1 if valid UTF-8, else byte index of first malformed byte."},
     {"get_configs", get_configs, METH_NOARGS},
     {"get_recursion_depth", get_recursion_depth, METH_NOARGS},
     {"get_c_recursion_remaining", get_c_recursion_remaining, METH_NOARGS},

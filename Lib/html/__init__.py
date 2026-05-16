@@ -5,6 +5,11 @@ General functions for HTML manipulation.
 import re as _re
 from html.entities import html5 as _html5
 
+try:
+    from _html import escape as _c_escape
+except ImportError:
+    _c_escape = None
+
 
 __all__ = ['escape', 'unescape']
 
@@ -16,6 +21,11 @@ def escape(s, quote=True):
     characters, both double quote (") and single quote (') characters are also
     translated.
     """
+    # SIMD-accelerated path for exact str.  str subclasses fall through
+    # to the historical pure-Python implementation, matching the behavior
+    # of str.replace (which always returns a plain str).
+    if _c_escape is not None and type(s) is str:
+        return _c_escape(s, quote)
     s = s.replace("&", "&amp;") # Must be done first!
     s = s.replace("<", "&lt;")
     s = s.replace(">", "&gt;")

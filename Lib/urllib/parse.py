@@ -39,6 +39,11 @@ import types
 import warnings
 import ipaddress
 
+try:
+    import _urllib_parse as _c_urllib_parse
+except ImportError:
+    _c_urllib_parse = None
+
 __all__ = ["urlparse", "urlunparse", "urljoin", "urldefrag",
            "urlsplit", "urlunsplit", "urlencode", "parse_qs",
            "parse_qsl", "quote", "quote_plus", "quote_from_bytes",
@@ -683,6 +688,9 @@ def _unquote_impl(string: bytes | bytearray | str) -> bytes | bytearray:
         return b''
     if isinstance(string, str):
         string = string.encode('utf-8')
+    # SIMD-accelerated C path when available.
+    if _c_urllib_parse is not None:
+        return _c_urllib_parse.unquote_to_bytes(string)
     bits = string.split(b'%')
     if len(bits) == 1:
         return string
@@ -975,6 +983,18 @@ def quote_plus(string, safe='', encoding=None, errors=None):
 def _byte_quoter_factory(safe):
     return _Quoter(safe).__getitem__
 
+@functools.lru_cache(maxsize=64)
+def _safe_classifier_tables(safe):
+    """Return the (bitmap_lo, bitmap_hi) vpshufb tables for the safe
+    set ALWAYS_SAFE | safe.  `safe` must be bytes (already ASCII-only)."""
+    bitmap = bytearray(32)
+    for c in _ALWAYS_SAFE_BYTES:
+        bitmap[c >> 3] |= 1 << (c & 7)
+    for c in safe:
+        bitmap[c >> 3] |= 1 << (c & 7)
+    return _c_urllib_parse.build_classifier(bytes(bitmap))
+
+
 def quote_from_bytes(bs, safe='/'):
     """Like quote(), but accepts a bytes object rather than a str, and does
     not perform string-to-bytes encoding.  It always returns an ASCII string.
@@ -990,6 +1010,10 @@ def quote_from_bytes(bs, safe='/'):
     else:
         # List comprehensions are faster than generator expressions.
         safe = bytes([c for c in safe if c < 128])
+    if _c_urllib_parse is not None:
+        lo, hi = _safe_classifier_tables(safe)
+        return _c_urllib_parse.quote_from_bytes(bs, lo, hi)
+    # Pure-Python fallback.
     if not bs.rstrip(_ALWAYS_SAFE_BYTES + safe):
         return bs.decode()
     quoter = _byte_quoter_factory(safe)

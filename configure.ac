@@ -7199,6 +7199,7 @@ SRCDIRS="\
   Modules/_multiprocessing \
   Modules/_sqlite \
   Modules/_sre \
+  Modules/_swissset \
   Modules/_testcapi \
   Modules/_testinternalcapi \
   Modules/_testlimitedcapi \
@@ -8108,6 +8109,67 @@ AC_SUBST([LIBHACL_BLAKE2_SIMD256_OBJS])
 ### end(HACL* configuration)
 
 ###############################################################################
+# SIMD backend dispatch (Python/simd/) — runtime-selected hot-path kernels.
+#
+# Each ISA target is detected by trying the compiler flag with -Werror.  If
+# the compiler accepts the flag we (a) define _Py_SIMD_HAVE_<KIND> so the
+# dispatcher knows the kernel is linked in, (b) export PY_SIMD_<KIND>_FLAGS
+# to Makefile.pre.in for the per-file build rule, and (c) add the backend
+# .o to PY_SIMD_BACKEND_OBJS.
+#
+# The generic backend is always built.  Per-arch backends are gated on both
+# the host arch (so we don't try `-mavx2` on aarch64) and -Werror acceptance.
+
+PY_SIMD_BACKEND_OBJS="Python/simd/ascii_generic.o Python/simd/swiss_generic.o Python/simd/codec_generic.o"
+
+case "$host_cpu" in
+  i[[3-6]]86|x86_64)
+    dnl SSE2 is baseline on x86_64 but we still probe to keep i386 honest.
+    AX_CHECK_COMPILE_FLAG([-msse2],[
+      [PY_SIMD_X86_SSE2_FLAGS="-msse2"]
+      [PY_SIMD_BACKEND_OBJS="$PY_SIMD_BACKEND_OBJS Python/simd/swiss_x86_sse2.o"]
+      AC_DEFINE([_Py_SIMD_HAVE_X86_SSE2], [1],
+                [Define to 1 if the SIMD x86 SSE2 backend is compiled in.])
+    ], [], [-Werror])
+
+    AX_CHECK_COMPILE_FLAG([-msse4.1],[
+      [PY_SIMD_X86_SSE41_FLAGS="-msse4.1"]
+      [PY_SIMD_BACKEND_OBJS="$PY_SIMD_BACKEND_OBJS Python/simd/codec_x86_sse41.o"]
+      AC_DEFINE([_Py_SIMD_HAVE_X86_SSE41], [1],
+                [Define to 1 if the SIMD x86 SSE4.1 backend is compiled in.])
+    ], [], [-Werror])
+
+    AX_CHECK_COMPILE_FLAG([-mavx2],[
+      [PY_SIMD_X86_AVX2_FLAGS="-mavx2"]
+      [PY_SIMD_BACKEND_OBJS="$PY_SIMD_BACKEND_OBJS Python/simd/ascii_x86_avx2.o Python/simd/codec_x86_avx2.o"]
+      AC_DEFINE([_Py_SIMD_HAVE_X86_AVX2], [1],
+                [Define to 1 if the SIMD x86 AVX2 backend is compiled in.])
+    ], [], [-Werror])
+
+    AX_CHECK_COMPILE_FLAG([-mavx512f -mavx512bw -mavx512vl],[
+      [PY_SIMD_X86_AVX512BWVL_FLAGS="-mavx512f -mavx512bw -mavx512vl"]
+      [PY_SIMD_BACKEND_OBJS="$PY_SIMD_BACKEND_OBJS Python/simd/ascii_x86_avx512bwvl.o Python/simd/codec_x86_avx512bwvl.o"]
+      AC_DEFINE([_Py_SIMD_HAVE_X86_AVX512BWVL], [1],
+                [Define to 1 if the SIMD x86 AVX-512 BW+VL backend is compiled in.])
+    ], [], [-Werror])
+
+    AX_CHECK_COMPILE_FLAG([-mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512vbmi2],[
+      [PY_SIMD_X86_AVX512VBMI_FLAGS="-mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512vbmi2"]
+      [PY_SIMD_BACKEND_OBJS="$PY_SIMD_BACKEND_OBJS Python/simd/codec_x86_avx512vbmi.o"]
+      AC_DEFINE([_Py_SIMD_HAVE_X86_AVX512VBMI], [1],
+                [Define to 1 if the SIMD x86 AVX-512 VBMI backend is compiled in.])
+    ], [], [-Werror])
+    ;;
+esac
+
+AC_SUBST([PY_SIMD_X86_SSE2_FLAGS])
+AC_SUBST([PY_SIMD_X86_SSE41_FLAGS])
+AC_SUBST([PY_SIMD_X86_AVX2_FLAGS])
+AC_SUBST([PY_SIMD_X86_AVX512BWVL_FLAGS])
+AC_SUBST([PY_SIMD_X86_AVX512VBMI_FLAGS])
+AC_SUBST([PY_SIMD_BACKEND_OBJS])
+
+###############################################################################
 # HACL*-based cryptographic primitives
 
 AC_MSG_CHECKING([for HACL* library linking type])
@@ -8217,6 +8279,7 @@ PY_STDLIB_MOD([_testmultiphase], [test "$TEST_MODULES" = yes], [test "$ac_cv_fun
 PY_STDLIB_MOD([_testsinglephase], [test "$TEST_MODULES" = yes], [test "$ac_cv_func_dlopen" = yes])
 PY_STDLIB_MOD([xxsubtype], [test "$TEST_MODULES" = yes])
 PY_STDLIB_MOD([_xxtestfuzz], [test "$TEST_MODULES" = yes])
+PY_STDLIB_MOD([_swissset], [], [], [-I$srcdir/Modules/_swissset -DPy_BUILD_CORE_MODULE], [])
 PY_STDLIB_MOD([_ctypes_test],
   [test "$TEST_MODULES" = yes], [test "$have_libffi" = yes -a "$ac_cv_func_dlopen" = yes],
   [$LIBFFI_CFLAGS], [$LIBFFI_LIBS $LIBM])

@@ -1,6 +1,7 @@
 #include "Python.h"
 #include "pycore_abstract.h"   // _PyIndex_Check()
 #include "pycore_bytes_methods.h"
+#include "pycore_simd.h"       // _Py_SIMD.bytes.{lower,upper}
 
 PyDoc_STRVAR_shared(_Py_isspace__doc__,
 "B.isspace() -> bool\n\
@@ -250,11 +251,7 @@ Return a copy of B with all ASCII characters converted to lowercase.");
 void
 _Py_bytes_lower(char *result, const char *cptr, Py_ssize_t len)
 {
-    Py_ssize_t i;
-
-    for (i = 0; i < len; i++) {
-        result[i] = Py_TOLOWER((unsigned char) cptr[i]);
-    }
+    _Py_SIMD.bytes.lower((const uint8_t *)cptr, len, (uint8_t *)result);
 }
 
 
@@ -266,11 +263,7 @@ Return a copy of B with all ASCII characters converted to uppercase.");
 void
 _Py_bytes_upper(char *result, const char *cptr, Py_ssize_t len)
 {
-    Py_ssize_t i;
-
-    for (i = 0; i < len; i++) {
-        result[i] = Py_TOUPPER((unsigned char) cptr[i]);
-    }
+    _Py_SIMD.bytes.upper((const uint8_t *)cptr, len, (uint8_t *)result);
 }
 
 

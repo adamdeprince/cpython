@@ -236,6 +236,18 @@ LIBHACL_LDFLAGS=@LIBHACL_LDFLAGS@
 LIBHACL_BLAKE2_SIMD128_CFLAGS=@LIBHACL_SIMD128_FLAGS@ -DHACL_CAN_COMPILE_VEC128
 LIBHACL_BLAKE2_SIMD256_CFLAGS=@LIBHACL_SIMD256_FLAGS@ -DHACL_CAN_COMPILE_VEC256
 
+# SIMD backend build configuration (Python/simd/).  The dispatcher
+# (simd_dispatch.o) is always built; per-arch kernel objects are listed in
+# @PY_SIMD_BACKEND_OBJS@ only when configure decided the compiler can build
+# them.  Each backend .c file is compiled with its own -m flag set so that
+# its intrinsics are visible to that translation unit alone.
+PY_SIMD_BACKEND_OBJS=@PY_SIMD_BACKEND_OBJS@
+PY_SIMD_X86_SSE2_FLAGS=@PY_SIMD_X86_SSE2_FLAGS@
+PY_SIMD_X86_SSE41_FLAGS=@PY_SIMD_X86_SSE41_FLAGS@
+PY_SIMD_X86_AVX2_FLAGS=@PY_SIMD_X86_AVX2_FLAGS@
+PY_SIMD_X86_AVX512BWVL_FLAGS=@PY_SIMD_X86_AVX512BWVL_FLAGS@
+PY_SIMD_X86_AVX512VBMI_FLAGS=@PY_SIMD_X86_AVX512VBMI_FLAGS@
+
 # Module state, compiler flags and linker flags
 # Empty CFLAGS and LDFLAGS are omitted.
 # states:
@@ -489,6 +501,8 @@ PYTHON_OBJS=	\
 		Python/pytime.o \
 		Python/qsbr.o \
 		Python/bootstrap_hash.o \
+		Python/simd_dispatch.o \
+		$(PY_SIMD_BACKEND_OBJS) \
 		Python/specialize.o \
 		Python/stackrefs.o \
 		Python/structmember.o \
@@ -1582,6 +1596,45 @@ Modules/_hacl/Hacl_Streaming_HMAC.o: $(srcdir)/Modules/_hacl/Hacl_Streaming_HMAC
 $(LIBHACL_HMAC_LIB_STATIC): $(LIBHACL_HMAC_OBJS)
 	-rm -f $@
 	$(AR) $(ARFLAGS) $@ $(LIBHACL_HMAC_OBJS)
+
+##########################################################################
+# SIMD backend build rules (Python/simd/).  Each backend translation unit
+# is compiled with its own -m flag set so its intrinsics are visible only
+# within that file.  The dispatcher (Python/simd_dispatch.c) uses default
+# CFLAGS and only references the kernels by symbol name.
+
+PY_SIMD_HEADERS= \
+		$(srcdir)/Include/internal/pycore_simd.h
+
+Python/simd/ascii_generic.o: $(srcdir)/Python/simd/ascii_generic.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) -o $@ $(srcdir)/Python/simd/ascii_generic.c
+
+Python/simd/ascii_x86_avx2.o: $(srcdir)/Python/simd/ascii_x86_avx2.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_AVX2_FLAGS) -o $@ $(srcdir)/Python/simd/ascii_x86_avx2.c
+
+Python/simd/ascii_x86_avx512bwvl.o: $(srcdir)/Python/simd/ascii_x86_avx512bwvl.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_AVX512BWVL_FLAGS) -o $@ $(srcdir)/Python/simd/ascii_x86_avx512bwvl.c
+
+Python/simd/swiss_generic.o: $(srcdir)/Python/simd/swiss_generic.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) -o $@ $(srcdir)/Python/simd/swiss_generic.c
+
+Python/simd/swiss_x86_sse2.o: $(srcdir)/Python/simd/swiss_x86_sse2.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_SSE2_FLAGS) -o $@ $(srcdir)/Python/simd/swiss_x86_sse2.c
+
+Python/simd/codec_generic.o: $(srcdir)/Python/simd/codec_generic.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) -o $@ $(srcdir)/Python/simd/codec_generic.c
+
+Python/simd/codec_x86_sse41.o: $(srcdir)/Python/simd/codec_x86_sse41.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_SSE41_FLAGS) -o $@ $(srcdir)/Python/simd/codec_x86_sse41.c
+
+Python/simd/codec_x86_avx2.o: $(srcdir)/Python/simd/codec_x86_avx2.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_AVX2_FLAGS) -o $@ $(srcdir)/Python/simd/codec_x86_avx2.c
+
+Python/simd/codec_x86_avx512bwvl.o: $(srcdir)/Python/simd/codec_x86_avx512bwvl.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_AVX512BWVL_FLAGS) -o $@ $(srcdir)/Python/simd/codec_x86_avx512bwvl.c
+
+Python/simd/codec_x86_avx512vbmi.o: $(srcdir)/Python/simd/codec_x86_avx512vbmi.c $(PY_SIMD_HEADERS)
+	$(CC) -c $(PY_CORE_CFLAGS) $(PY_SIMD_X86_AVX512VBMI_FLAGS) -o $@ $(srcdir)/Python/simd/codec_x86_avx512vbmi.c
 
 ##########################################################################
 # create relative links from build/lib.platform/egg.so to Modules/egg.so

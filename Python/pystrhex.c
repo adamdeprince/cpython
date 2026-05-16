@@ -1,6 +1,7 @@
 /* Format bytes as hexadecimal */
 
 #include "Python.h"
+#include "pycore_simd.h"          // _Py_SIMD.codec.hex_encode
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_unicodeobject.h" // _PyUnicode_CheckConsistency()
 
@@ -82,13 +83,10 @@ static PyObject *_Py_strhex_impl(const char* argbuf, const Py_ssize_t arglen,
     unsigned char c;
 
     if (bytes_per_sep_group == 0) {
-        for (i = j = 0; i < arglen; ++i) {
-            assert((j + 1) < resultlen);
-            c = argbuf[i];
-            retbuf[j++] = Py_hexdigits[c >> 4];
-            retbuf[j++] = Py_hexdigits[c & 0x0f];
-        }
-        assert(j == resultlen);
+        /* Fast no-separator path: dispatched SIMD hex encode. */
+        _Py_SIMD.codec.hex_encode((const uint8_t *)argbuf, arglen, retbuf);
+        (void)i; (void)j; (void)c;
+        assert(arglen * 2 == resultlen);
     }
     else {
         /* The number of complete chunk+sep periods */

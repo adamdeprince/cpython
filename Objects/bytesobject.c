@@ -12,6 +12,7 @@
 #include "pycore_long.h"          // _PyLong_DigitValue
 #include "pycore_object.h"        // _PyObject_GC_TRACK
 #include "pycore_pymem.h"         // PYMEM_CLEANBYTE
+#include "pycore_simd.h"          // _Py_SIMD.bytes dispatch
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_unicodeobject.h" // _PyUnicode_FormatLong()
 
@@ -2220,12 +2221,11 @@ bytes_translate_impl(PyBytesObject *self, PyObject *table,
     input = PyBytes_AS_STRING(input_obj);
 
     if (dellen == 0 && table_chars != NULL) {
-        /* If no deletions are required, use faster code */
-        for (i = inlen; --i >= 0; ) {
-            c = Py_CHARMASK(*input++);
-            if (Py_CHARMASK((*output++ = table_chars[c])) != c)
-                changed = 1;
-        }
+        /* No deletions: dispatched SIMD path. */
+        changed = _Py_SIMD.bytes.translate(
+            (const uint8_t *)input, inlen,
+            (const uint8_t *)table_chars, (uint8_t *)output);
+        (void)i; (void)c;
         if (!changed && PyBytes_CheckExact(input_obj)) {
             Py_SETREF(result, Py_NewRef(input_obj));
         }
@@ -2234,26 +2234,38 @@ bytes_translate_impl(PyBytesObject *self, PyObject *table,
         return result;
     }
 
+    /* Build a flat 256-byte translation table and a 256-byte keep-mask
+     * for the dispatched SIMD path.  The keep-mask carries the delete
+     * info (0 = drop the byte). */
+    unsigned char flat_table[256];
+    unsigned char keep_mask[256];
     if (table_chars == NULL) {
-        for (i = 0; i < 256; i++)
-            trans_table[i] = Py_CHARMASK(i);
+        for (i = 0; i < 256; i++) flat_table[i] = (unsigned char)i;
     } else {
-        for (i = 0; i < 256; i++)
-            trans_table[i] = Py_CHARMASK(table_chars[i]);
+        for (i = 0; i < 256; i++) flat_table[i] = (unsigned char)table_chars[i];
     }
     PyBuffer_Release(&table_view);
-
-    for (i = 0; i < dellen; i++)
-        trans_table[(int) Py_CHARMASK(del_table_chars[i])] = -1;
+    memset(keep_mask, 0xFF, 256);
+    for (i = 0; i < dellen; i++) {
+        keep_mask[(unsigned char)del_table_chars[i]] = 0x00;
+    }
     PyBuffer_Release(&del_table_view);
 
-    for (i = inlen; --i >= 0; ) {
-        c = Py_CHARMASK(*input++);
-        if (trans_table[c] != -1)
-            if (Py_CHARMASK(*output++ = (char)trans_table[c]) == c)
-                continue;
-        changed = 1;
+    Py_ssize_t out_len = _Py_SIMD.bytes.translate_delete(
+        (const uint8_t *)input, inlen,
+        flat_table, keep_mask, (uint8_t *)output);
+    output = (char *)output_start + out_len;
+
+    /* Determine if anything changed (different length or different
+     * bytes).  Used only to short-circuit the new-bytes allocation. */
+    changed = (out_len != inlen);
+    if (!changed) {
+        if (memcmp(input, output_start, inlen) != 0) {
+            changed = 1;
+        }
     }
+    (void)trans_table; (void)c;
+
     if (!changed && PyBytes_CheckExact(input_obj)) {
         Py_DECREF(result);
         return Py_NewRef(input_obj);

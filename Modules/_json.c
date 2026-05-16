@@ -13,6 +13,7 @@
 #include "pycore_global_strings.h" // _Py_ID()
 #include "pycore_pyerrors.h"      // _PyErr_FormatNote
 #include "pycore_runtime.h"       // _PyRuntime
+#include "pycore_simd.h"          // _Py_SIMD.json.scan_string
 #include "pycore_unicodeobject.h" // _PyUnicode_CheckConsistency()
 
 #include <stdbool.h>              // bool
@@ -146,11 +147,51 @@ ascii_escape_unichar(Py_UCS4 c, unsigned char *output, Py_ssize_t chars)
     return chars;
 }
 
+/* Escape-width table for ascii_escape_unicode's SIMD size pass.
+ * Mirrors the d= cases in the original scalar code. */
+static inline Py_ssize_t
+ascii_escape_width(Py_UCS4 c)
+{
+    switch (c) {
+    case '\\': case '"': case '\b': case '\f':
+    case '\n': case '\r': case '\t':
+        return 2;
+    default:
+        return (c >= 0x10000) ? 12 : 6;
+    }
+}
+
+/* Bulk-copy helpers for the SIMD encode-pass macros.
+ *
+ * The escape-scan SIMD kernels stop on any char > 0x7E, so safe runs are
+ * by definition all-ASCII (high bits zero).  Narrowing UCS2/UCS4 -> UCS1
+ * is a simple truncating cast. */
+static inline void
+json_copy_ucs1(Py_UCS1 *dst, const uint8_t *src, Py_ssize_t n)
+{
+    memcpy(dst, src, (size_t)n);
+}
+
+static inline void
+json_narrow_ucs2(Py_UCS1 *dst, const uint16_t *src, Py_ssize_t n)
+{
+    for (Py_ssize_t k = 0; k < n; k++) {
+        dst[k] = (Py_UCS1)src[k];
+    }
+}
+
+static inline void
+json_narrow_ucs4(Py_UCS1 *dst, const uint32_t *src, Py_ssize_t n)
+{
+    for (Py_ssize_t k = 0; k < n; k++) {
+        dst[k] = (Py_UCS1)src[k];
+    }
+}
+
 static PyObject *
 ascii_escape_unicode(PyObject *pystr)
 {
     /* Take a PyUnicode pystr and return a new ASCII-only escaped PyUnicode */
-    Py_ssize_t i;
     Py_ssize_t input_chars;
     Py_ssize_t output_size;
     Py_ssize_t chars;
@@ -163,57 +204,132 @@ ascii_escape_unicode(PyObject *pystr)
     input = PyUnicode_DATA(pystr);
     kind = PyUnicode_KIND(pystr);
 
-    /* Compute the output size */
-    for (i = 0, output_size = 2; i < input_chars; i++) {
-        Py_UCS4 c = PyUnicode_READ(kind, input, i);
-        Py_ssize_t d;
-        if (S_CHAR(c)) {
-            d = 1;
+    /* SIMD fast path: if no char in the input needs escaping under
+     * ensure_ascii=True semantics ('"', '\\', c<0x20, c>0x7E), the
+     * output is just '"' + input + '"' as a pure-ASCII string.
+     *
+     * Only UCS1 input can ever reach this fast path: CPython stores
+     * a string as PyUnicode_{2,4}BYTE_KIND only when it actually
+     * contains a codepoint >= 0x100 / >= 0x10000, and any such
+     * codepoint trips the c>0x7E predicate.  So we skip the call for
+     * wider kinds — they always fall through to the scalar two-pass. */
+    if (kind == PyUnicode_1BYTE_KIND) {
+        Py_ssize_t scan = _Py_SIMD.json.escape_scan_ascii(
+            (const uint8_t *)input, input_chars);
+        if (scan == input_chars) {
+            rval = PyUnicode_New(input_chars + 2, 127);
+            if (rval == NULL) return NULL;
+            output = PyUnicode_1BYTE_DATA(rval);
+            output[0] = '"';
+            memcpy(output + 1, input, (size_t)input_chars);
+            output[input_chars + 1] = '"';
+#ifdef Py_DEBUG
+            assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+            return rval;
         }
-        else {
-            switch(c) {
-            case '\\': case '"': case '\b': case '\f':
-            case '\n': case '\r': case '\t':
-                d = 2; break;
-            default:
-                d = c >= 0x10000 ? 12 : 6;
-            }
-        }
-        if (output_size > PY_SSIZE_T_MAX - d) {
-            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
-            return NULL;
-        }
-        output_size += d;
     }
+
+    /* SIMD size pass with burst-count of consecutive escapes (see
+     * escape_unicode's encode pass for the burst-rationale).  ascii
+     * mode's escape predicate adds c > 0x7E (all non-ASCII codepoints
+     * become \uXXXX or surrogate pairs in the output). */
+#define NEEDS_ESCAPE_ASCII(c) (!S_CHAR((Py_UCS4)(c)))
+#define ASCII_SIZE_PASS(ELEM_T, SCAN_FN) do { \
+        const ELEM_T *p = (const ELEM_T *)input; \
+        Py_ssize_t off = 0; \
+        while (off < input_chars) { \
+            Py_ssize_t next = SCAN_FN(p + off, input_chars - off); \
+            if (output_size > PY_SSIZE_T_MAX - next) goto size_overflow; \
+            output_size += next; \
+            off += next; \
+            while (off < input_chars && NEEDS_ESCAPE_ASCII(p[off])) { \
+                Py_ssize_t d = ascii_escape_width((Py_UCS4)p[off]); \
+                if (output_size > PY_SSIZE_T_MAX - d) goto size_overflow; \
+                output_size += d; \
+                off++; \
+            } \
+        } \
+    } while (0)
+
+    output_size = 2;
+    if (kind == PyUnicode_1BYTE_KIND) {
+        ASCII_SIZE_PASS(uint8_t, _Py_SIMD.json.escape_scan_ascii);
+    } else if (kind == PyUnicode_2BYTE_KIND) {
+        ASCII_SIZE_PASS(uint16_t, _Py_SIMD.json.escape_scan_ascii_ucs2);
+    } else {
+        ASCII_SIZE_PASS(uint32_t, _Py_SIMD.json.escape_scan_ascii_ucs4);
+    }
+#undef ASCII_SIZE_PASS
 
     rval = PyUnicode_New(output_size, 127);
     if (rval == NULL) {
         return NULL;
     }
     output = PyUnicode_1BYTE_DATA(rval);
-    chars = 0;
-    output[chars++] = '"';
-    for (i = 0; i < input_chars; i++) {
-        Py_UCS4 c = PyUnicode_READ(kind, input, i);
-        if (S_CHAR(c)) {
-            output[chars++] = c;
-        }
-        else {
-            chars = ascii_escape_unichar(c, output, chars);
-        }
+
+    /* SIMD encode pass.  Output is always UCS1.  For UCS2/UCS4 input,
+     * the safe run is by definition all ASCII (the scan stops on any
+     * char > 0x7E), so narrowing is a trivial truncating copy.  The
+     * scalar narrow loops below typically run on short runs (UCS2/UCS4
+     * input is dense with non-ASCII chars), so SIMD-pack isn't worth
+     * the complexity. */
+#define ASCII_ENCODE_PASS(ELEM_T, SCAN_FN, NARROW_COPY) do { \
+        const ELEM_T *p = (const ELEM_T *)input; \
+        chars = 0; \
+        output[chars++] = '"'; \
+        Py_ssize_t off = 0; \
+        while (off < input_chars) { \
+            Py_ssize_t next = SCAN_FN(p + off, input_chars - off); \
+            if (next > 0) { \
+                NARROW_COPY(output + chars, p + off, next); \
+                chars += next; \
+                off += next; \
+            } \
+            while (off < input_chars && NEEDS_ESCAPE_ASCII(p[off])) { \
+                chars = ascii_escape_unichar((Py_UCS4)p[off], output, chars); \
+                off++; \
+            } \
+        } \
+        output[chars++] = '"'; \
+    } while (0)
+
+    if (kind == PyUnicode_1BYTE_KIND) {
+        ASCII_ENCODE_PASS(uint8_t, _Py_SIMD.json.escape_scan_ascii,
+                          json_copy_ucs1);
+    } else if (kind == PyUnicode_2BYTE_KIND) {
+        ASCII_ENCODE_PASS(uint16_t, _Py_SIMD.json.escape_scan_ascii_ucs2,
+                          json_narrow_ucs2);
+    } else {
+        ASCII_ENCODE_PASS(uint32_t, _Py_SIMD.json.escape_scan_ascii_ucs4,
+                          json_narrow_ucs4);
     }
-    output[chars++] = '"';
+#undef ASCII_ENCODE_PASS
+
 #ifdef Py_DEBUG
     assert(_PyUnicode_CheckConsistency(rval, 1));
 #endif
     return rval;
+
+size_overflow:
+    PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+    return NULL;
 }
 
 static PyObject *
 escape_unicode(PyObject *pystr)
 {
-    /* Take a PyUnicode pystr and return a new escaped PyUnicode */
-    Py_ssize_t i;
+    /* Take a PyUnicode pystr and return a new escaped PyUnicode.
+     *
+     * Two SIMD-driven passes:
+     *   1. SIZE: scan for next special, accumulate run-length + escape-width
+     *   2. ENCODE: scan for next special, memcpy run + emit escape
+     *
+     * In both passes, the SIMD scan replaces what was a per-char switch in
+     * the original scalar code; for sparse-escape input this turns N
+     * dispatches + bounds checks into ~N/64 SIMD chunks + 1 escape per
+     * special.  The fast-path skip at the top handles strings with zero
+     * specials in one shot. */
     Py_ssize_t input_chars;
     Py_ssize_t output_size;
     Py_ssize_t chars;
@@ -227,80 +343,141 @@ escape_unicode(PyObject *pystr)
     input = PyUnicode_DATA(pystr);
     kind = PyUnicode_KIND(pystr);
 
-    /* Compute the output size */
-    for (i = 0, output_size = 2; i < input_chars; i++) {
-        Py_UCS4 c = PyUnicode_READ(kind, input, i);
-        Py_ssize_t d;
-        switch (c) {
-        case '\\': case '"': case '\b': case '\f':
-        case '\n': case '\r': case '\t':
-            d = 2;
-            break;
-        default:
-            if (c <= 0x1f)
-                d = 6;
-            else
-                d = 1;
+    /* SIMD fast path: zero specials -> output = '"' + input + '"'. */
+    {
+        Py_ssize_t scan;
+        if (kind == PyUnicode_1BYTE_KIND) {
+            scan = _Py_SIMD.json.scan_string(
+                (const uint8_t *)input, input_chars, 1);
         }
-        if (output_size > PY_SSIZE_T_MAX - d) {
-            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
-            return NULL;
+        else if (kind == PyUnicode_2BYTE_KIND) {
+            scan = _Py_SIMD.json.scan_string_ucs2(
+                (const uint16_t *)input, input_chars, 1);
         }
-        output_size += d;
+        else {
+            scan = _Py_SIMD.json.scan_string_ucs4(
+                (const uint32_t *)input, input_chars, 1);
+        }
+        if (scan == input_chars) {
+            rval = PyUnicode_New(input_chars + 2, maxchar);
+            if (rval == NULL) return NULL;
+            int rkind = PyUnicode_KIND(rval);
+            void *output = PyUnicode_DATA(rval);
+            size_t esz = (size_t)rkind;
+            memcpy((char *)output + esz, input, (size_t)input_chars * esz);
+            PyUnicode_WRITE(rkind, output, 0, '"');
+            PyUnicode_WRITE(rkind, output, input_chars + 1, '"');
+#ifdef Py_DEBUG
+            assert(_PyUnicode_CheckConsistency(rval, 1));
+#endif
+            return rval;
+        }
     }
+
+    /* SIMD size pass, with burst-count of consecutive escapes (see
+     * encode pass for rationale). */
+#define NEEDS_ESCAPE_NONASCII(c) ((c) == '"' || (c) == '\\' || (c) < 0x20)
+#define ESCAPE_WIDTH_NONASCII(c) ( \
+        ((c) == '\\' || (c) == '"' || (c) == '\b' || (c) == '\f' \
+         || (c) == '\n' || (c) == '\r' || (c) == '\t') ? 2 : 6)
+#define SIZE_PASS(ELEM_T, SCAN_FN) do { \
+        const ELEM_T *p = (const ELEM_T *)input; \
+        Py_ssize_t off = 0; \
+        while (off < input_chars) { \
+            Py_ssize_t next = SCAN_FN(p + off, input_chars - off, 1); \
+            if (output_size > PY_SSIZE_T_MAX - next) goto size_overflow; \
+            output_size += next; \
+            off += next; \
+            /* Burst-count consecutive escapes. */ \
+            while (off < input_chars && NEEDS_ESCAPE_NONASCII(p[off])) { \
+                Py_ssize_t d = ESCAPE_WIDTH_NONASCII(p[off]); \
+                if (output_size > PY_SSIZE_T_MAX - d) goto size_overflow; \
+                output_size += d; \
+                off++; \
+            } \
+        } \
+    } while (0)
+
+    output_size = 2;  /* surrounding quotes */
+    if (kind == PyUnicode_1BYTE_KIND) {
+        SIZE_PASS(uint8_t, _Py_SIMD.json.scan_string);
+    } else if (kind == PyUnicode_2BYTE_KIND) {
+        SIZE_PASS(uint16_t, _Py_SIMD.json.scan_string_ucs2);
+    } else {
+        SIZE_PASS(uint32_t, _Py_SIMD.json.scan_string_ucs4);
+    }
+#undef SIZE_PASS
 
     rval = PyUnicode_New(output_size, maxchar);
     if (rval == NULL)
         return NULL;
 
-    kind = PyUnicode_KIND(rval);
+    /* Output kind matches input kind (maxchar preserved — escapes only
+     * emit ASCII chars, and the safe-char copy preserves the input range). */
+    assert(PyUnicode_KIND(rval) == kind);
 
-#define ENCODE_OUTPUT do { \
+    /* SIMD encode pass: scan, bulk-memcpy safe run, burst-emit consecutive
+     * escapes, repeat.  The burst-emit inner loop amortizes the scan call
+     * overhead for dense-escape regions — without it, a string where every
+     * char needs escaping pays one SIMD dispatch per char, which is worse
+     * than the original per-char switch. */
+#define ENCODE_PASS(ELEM_T, SCAN_FN) do { \
+        const ELEM_T *p = (const ELEM_T *)input; \
+        ELEM_T *out = (ELEM_T *)PyUnicode_DATA(rval); \
         chars = 0; \
-        output[chars++] = '"'; \
-        for (i = 0; i < input_chars; i++) { \
-            Py_UCS4 c = PyUnicode_READ(kind, input, i); \
-            switch (c) { \
-            case '\\': output[chars++] = '\\'; output[chars++] = c; break; \
-            case '"':  output[chars++] = '\\'; output[chars++] = c; break; \
-            case '\b': output[chars++] = '\\'; output[chars++] = 'b'; break; \
-            case '\f': output[chars++] = '\\'; output[chars++] = 'f'; break; \
-            case '\n': output[chars++] = '\\'; output[chars++] = 'n'; break; \
-            case '\r': output[chars++] = '\\'; output[chars++] = 'r'; break; \
-            case '\t': output[chars++] = '\\'; output[chars++] = 't'; break; \
-            default: \
-                if (c <= 0x1f) { \
-                    output[chars++] = '\\'; \
-                    output[chars++] = 'u'; \
-                    output[chars++] = '0'; \
-                    output[chars++] = '0'; \
-                    output[chars++] = Py_hexdigits[(c >> 4) & 0xf]; \
-                    output[chars++] = Py_hexdigits[(c     ) & 0xf]; \
-                } else { \
-                    output[chars++] = c; \
+        out[chars++] = '"'; \
+        Py_ssize_t off = 0; \
+        while (off < input_chars) { \
+            Py_ssize_t next = SCAN_FN(p + off, input_chars - off, 1); \
+            if (next > 0) { \
+                memcpy(out + chars, p + off, \
+                       (size_t)next * sizeof(ELEM_T)); \
+                chars += next; \
+                off += next; \
+            } \
+            /* Burst-emit consecutive escapes. */ \
+            while (off < input_chars && NEEDS_ESCAPE_NONASCII(p[off])) { \
+                ELEM_T c = p[off]; \
+                out[chars++] = '\\'; \
+                switch (c) { \
+                case '\\': out[chars++] = c; break; \
+                case '"':  out[chars++] = c; break; \
+                case '\b': out[chars++] = 'b'; break; \
+                case '\f': out[chars++] = 'f'; break; \
+                case '\n': out[chars++] = 'n'; break; \
+                case '\r': out[chars++] = 'r'; break; \
+                case '\t': out[chars++] = 't'; break; \
+                default: /* c < 0x20: emit \u00XX */ \
+                    out[chars++] = 'u'; \
+                    out[chars++] = '0'; \
+                    out[chars++] = '0'; \
+                    out[chars++] = (ELEM_T)Py_hexdigits[(c >> 4) & 0xf]; \
+                    out[chars++] = (ELEM_T)Py_hexdigits[(c     ) & 0xf]; \
+                    break; \
                 } \
+                off++; \
             } \
         } \
-        output[chars++] = '"'; \
+        out[chars++] = '"'; \
     } while (0)
 
     if (kind == PyUnicode_1BYTE_KIND) {
-        Py_UCS1 *output = PyUnicode_1BYTE_DATA(rval);
-        ENCODE_OUTPUT;
+        ENCODE_PASS(uint8_t, _Py_SIMD.json.scan_string);
     } else if (kind == PyUnicode_2BYTE_KIND) {
-        Py_UCS2 *output = PyUnicode_2BYTE_DATA(rval);
-        ENCODE_OUTPUT;
+        ENCODE_PASS(uint16_t, _Py_SIMD.json.scan_string_ucs2);
     } else {
-        Py_UCS4 *output = PyUnicode_4BYTE_DATA(rval);
-        assert(kind == PyUnicode_4BYTE_KIND);
-        ENCODE_OUTPUT;
+        ENCODE_PASS(uint32_t, _Py_SIMD.json.scan_string_ucs4);
     }
-#undef ENCODE_OUTPUT
+#undef ENCODE_PASS
 
 #ifdef Py_DEBUG
     assert(_PyUnicode_CheckConsistency(rval, 1));
 #endif
     return rval;
+
+size_overflow:
+    PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+    return NULL;
 }
 
 static void
@@ -405,14 +582,33 @@ scanstring_unicode(PyObject *pystr, Py_ssize_t end, int strict, Py_ssize_t *next
         {
             // Use tight scope variable to help register allocation.
             Py_UCS4 d = 0;
-            for (next = end; next < len; next++) {
-                d = PyUnicode_READ(kind, buf, next);
-                if (d == '"' || d == '\\') {
-                    break;
+            /* Dispatched SIMD fast path: one kernel per CPython string
+             * kind (UCS1/UCS2/UCS4).  Returns the char index of the
+             * next `"`, `\\`, or (strict) control char, or `len` if
+             * none.  All three kinds are covered. */
+            if (end < len) {
+                Py_ssize_t off;
+                if (kind == PyUnicode_1BYTE_KIND) {
+                    off = _Py_SIMD.json.scan_string(
+                        (const uint8_t *)buf + end, len - end, strict);
                 }
-                if (d <= 0x1f && strict) {
-                    raise_errmsg("Invalid control character at", pystr, next);
-                    goto bail;
+                else if (kind == PyUnicode_2BYTE_KIND) {
+                    off = _Py_SIMD.json.scan_string_ucs2(
+                        (const uint16_t *)buf + end, len - end, strict);
+                }
+                else {  /* PyUnicode_4BYTE_KIND */
+                    off = _Py_SIMD.json.scan_string_ucs4(
+                        (const uint32_t *)buf + end, len - end, strict);
+                }
+                next = end + off;
+                if (next < len) {
+                    d = PyUnicode_READ(kind, buf, next);
+                    if (d <= 0x1f && strict) {
+                        raise_errmsg("Invalid control character at",
+                                     pystr, next);
+                        goto bail;
+                    }
+                    /* d is '"' or '\\' — fall through to post-loop. */
                 }
             }
             c = d;

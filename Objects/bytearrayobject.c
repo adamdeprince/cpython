@@ -10,6 +10,7 @@
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_long.h"          // _PyLong_FromUnsignedChar()
 #include "pycore_pyatomic_ft_wrappers.h"
+#include "pycore_simd.h"          // _Py_SIMD.bytes.translate
 #include "bytesobject.h"
 
 /*[clinic input]
@@ -1642,30 +1643,32 @@ bytearray_translate_impl(PyByteArrayObject *self, PyObject *table,
     input = PyByteArray_AS_STRING(input_obj);
 
     if (vdel.len == 0 && table_chars != NULL) {
-        /* If no deletions are required, use faster code */
-        for (i = inlen; --i >= 0; ) {
-            c = Py_CHARMASK(*input++);
-            *output++ = table_chars[c];
-        }
+        /* Dispatched SIMD path; bytearray ignores the changed flag. */
+        (void)_Py_SIMD.bytes.translate(
+            (const uint8_t *)input, inlen,
+            (const uint8_t *)table_chars, (uint8_t *)output);
+        (void)i; (void)c;
         goto done;
     }
 
+    /* Dispatched SIMD translate+delete path. */
+    unsigned char flat_table[256];
+    unsigned char keep_mask[256];
     if (table_chars == NULL) {
-        for (i = 0; i < 256; i++)
-            trans_table[i] = Py_CHARMASK(i);
+        for (i = 0; i < 256; i++) flat_table[i] = (unsigned char)i;
     } else {
-        for (i = 0; i < 256; i++)
-            trans_table[i] = Py_CHARMASK(table_chars[i]);
+        for (i = 0; i < 256; i++) flat_table[i] = (unsigned char)table_chars[i];
     }
-
-    for (i = 0; i < vdel.len; i++)
-        trans_table[(int) Py_CHARMASK( ((unsigned char*)vdel.buf)[i] )] = -1;
-
-    for (i = inlen; --i >= 0; ) {
-        c = Py_CHARMASK(*input++);
-        if (trans_table[c] != -1)
-            *output++ = (char)trans_table[c];
+    memset(keep_mask, 0xFF, 256);
+    for (i = 0; i < vdel.len; i++) {
+        keep_mask[((unsigned char *)vdel.buf)[i]] = 0x00;
     }
+    Py_ssize_t out_len = _Py_SIMD.bytes.translate_delete(
+        (const uint8_t *)input, inlen,
+        flat_table, keep_mask, (uint8_t *)output);
+    output = (char *)output_start + out_len;
+    (void)trans_table; (void)c;
+
     /* Fix the size of the resulting bytearray */
     if (inlen > 0)
         if (PyByteArray_Resize(result, output - output_start) < 0) {

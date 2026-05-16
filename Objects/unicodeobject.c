@@ -56,6 +56,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include "pycore_pyhash.h"        // _Py_HashSecret_t
 #include "pycore_pylifecycle.h"   // _Py_SetFileSystemEncoding()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
+#include "pycore_simd.h"          // _Py_SIMD dispatch
 #include "pycore_tuple.h"         // _PyTuple_FromArray()
 #include "pycore_ucnhash.h"       // _PyUnicode_Name_CAPI
 #include "pycore_unicodeobject.h" // struct _Py_unicode_state
@@ -5099,6 +5100,10 @@ ctz(size_t v)
 
 #if HAVE_CTZ && PY_LITTLE_ENDIAN
 // load p[0]..p[size-1] as a size_t without unaligned access nor read ahead.
+// (Currently unused since find_first_nonascii moved to the SIMD dispatch;
+// kept here for any future utf8_*-related callers.)
+static size_t load_unaligned(const unsigned char *p, size_t size)
+    __attribute__((unused));
 static size_t
 load_unaligned(const unsigned char *p, size_t size)
 {
@@ -5148,72 +5153,54 @@ load_unaligned(const unsigned char *p, size_t size)
 /*
  * Find the first non-ASCII character in a byte sequence.
  *
- * This function scans a range of bytes from `start` to `end` and returns the
- * index of the first byte that is not an ASCII character (i.e., has the most
- * significant bit set). If all characters in the range are ASCII, it returns
- * `end - start`.
- */
-static Py_ssize_t
+ * Dispatched to the SIMD backend selected at startup
+ * (see Python/simd_dispatch.c).  For inputs smaller than the dispatch
+ * crossover (~72 bytes empirically on Tiger Lake), we run an inline
+ * size_t scan to skip the ~1.5 ns indirect-call cost.  The branch is
+ * highly predictable (real workloads tend to cluster around one size
+ * regime). */
+#define _FFNA_INLINE_THRESHOLD 64
+
+static inline Py_ssize_t
+find_first_nonascii_inline_short(const unsigned char *src, Py_ssize_t n)
+{
+#if SIZEOF_SIZE_T <= SIZEOF_VOID_P
+    Py_ssize_t i = 0;
+    while (i + (Py_ssize_t)sizeof(size_t) <= n) {
+        size_t v;
+        memcpy(&v, src + i, sizeof(size_t));
+        v &= ASCII_CHAR_MASK;
+        if (v) {
+#if PY_LITTLE_ENDIAN && HAVE_CTZ
+            return i + (ctz(v) - 7) / 8;
+#else
+            break;
+#endif
+        }
+        i += (Py_ssize_t)sizeof(size_t);
+    }
+    while (i < n) {
+        if (src[i] & 0x80) return i;
+        i++;
+    }
+    return n;
+#else
+    Py_ssize_t i;
+    for (i = 0; i < n; i++) {
+        if (src[i] & 0x80) return i;
+    }
+    return n;
+#endif
+}
+
+static inline Py_ssize_t
 find_first_nonascii(const unsigned char *start, const unsigned char *end)
 {
-    // The search is done in `size_t` chunks.
-    // The start and end might not be aligned at `size_t` boundaries,
-    // so they're handled specially.
-
-    const unsigned char *p = start;
-
-    if (end - start >= SIZEOF_SIZE_T) {
-        // Avoid unaligned read.
-#if PY_LITTLE_ENDIAN && HAVE_CTZ
-        size_t u;
-        memcpy(&u, p, sizeof(size_t));
-        u &= ASCII_CHAR_MASK;
-        if (u) {
-            return (ctz(u) - 7) / 8;
-        }
-        p = _Py_ALIGN_DOWN(p + SIZEOF_SIZE_T, SIZEOF_SIZE_T);
-#else /* PY_LITTLE_ENDIAN && HAVE_CTZ */
-        const unsigned char *p2 = _Py_ALIGN_UP(p, SIZEOF_SIZE_T);
-        while (p < p2) {
-            if (*p & 0x80) {
-                return p - start;
-            }
-            p++;
-        }
-#endif
-
-        const unsigned char *e = end - SIZEOF_SIZE_T;
-        while (p <= e) {
-            size_t u = (*(const size_t *)p) & ASCII_CHAR_MASK;
-            if (u) {
-#if PY_LITTLE_ENDIAN && HAVE_CTZ
-                return p - start + (ctz(u) - 7) / 8;
-#else
-                // big endian and minor compilers are difficult to test.
-                // fallback to per byte check.
-                break;
-#endif
-            }
-            p += SIZEOF_SIZE_T;
-        }
+    Py_ssize_t n = end - start;
+    if (n < _FFNA_INLINE_THRESHOLD) {
+        return find_first_nonascii_inline_short(start, n);
     }
-#if PY_LITTLE_ENDIAN && HAVE_CTZ
-    assert((end - p) < SIZEOF_SIZE_T);
-    // we can not use *(const size_t*)p to avoid buffer overrun.
-    size_t u = load_unaligned(p, end - p) & ASCII_CHAR_MASK;
-    if (u) {
-        return p - start + (ctz(u) - 7) / 8;
-    }
-    return end - start;
-#else
-    while (p < end) {
-        if (*p & 0x80) {
-            break;
-        }
-        p++;
-    }
-    return p - start;
-#endif
+    return _Py_SIMD.ascii.find_first_nonascii(start, n);
 }
 
 static inline int
@@ -5270,34 +5257,10 @@ utf8_count_codepoints(const unsigned char *s, const unsigned char *end)
 static Py_ssize_t
 ascii_decode(const char *start, const char *end, Py_UCS1 *dest)
 {
-#if SIZEOF_SIZE_T <= SIZEOF_VOID_P
-    if (_Py_IS_ALIGNED(start, ALIGNOF_SIZE_T)
-        && _Py_IS_ALIGNED(dest, ALIGNOF_SIZE_T))
-    {
-        /* Fast path, see in STRINGLIB(utf8_decode) for
-           an explanation. */
-        const char *p = start;
-        Py_UCS1 *q = dest;
-        while (p + SIZEOF_SIZE_T <= end) {
-            size_t value = *(const size_t *) p;
-            if (value & ASCII_CHAR_MASK)
-                break;
-            *((size_t *)q) = value;
-            p += SIZEOF_SIZE_T;
-            q += SIZEOF_SIZE_T;
-        }
-        while (p < end) {
-            if ((unsigned char)*p & 0x80)
-                break;
-            *q++ = *p++;
-        }
-        return p - start;
-    }
-#endif
-    Py_ssize_t pos = find_first_nonascii((const unsigned char*)start,
-                                         (const unsigned char*)end);
-    memcpy(dest, start, pos);
-    return pos;
+    /* Dispatched to the SIMD backend selected at startup
+     * (see Python/simd_dispatch.c).  The generic backend reproduces the
+     * historical word-at-a-time scalar loop. */
+    return _Py_SIMD.ascii.ascii_decode(start, end, dest);
 }
 
 static int

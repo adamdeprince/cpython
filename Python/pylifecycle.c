@@ -26,6 +26,7 @@
 #include "pycore_runtime.h"       // _Py_ID()
 #include "pycore_runtime_init.h"  // _PyRuntimeState_INIT
 #include "pycore_setobject.h"     // _PySet_NextEntry()
+#include "pycore_simd.h"          // _PySimd_Init()
 #include "pycore_sysmodule.h"     // _PySys_ClearAttrString()
 #include "pycore_traceback.h"     // _Py_DumpTracebackThreads()
 #include "pycore_typeobject.h"    // _PyTypes_InitTypes()
@@ -504,6 +505,15 @@ pycore_init_runtime(_PyRuntimeState *runtime,
 
     _Py_InitVersion();
     _Py_DumpTraceback_Init();
+
+    /* Resolve and install the SIMD backend before any subsystem can run
+     * ASCII-decoding hot paths.  The vtable is statically initialized to
+     * the generic backend so calls before this point are correct; we just
+     * swap the function pointers to the chosen backend. */
+    status = _PySimd_Init(config);
+    if (_PyStatus_EXCEPTION(status)) {
+        return status;
+    }
 
     status = _Py_HashRandomization_Init(config);
     if (_PyStatus_EXCEPTION(status)) {

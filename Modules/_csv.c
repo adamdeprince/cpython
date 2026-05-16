@@ -15,6 +15,7 @@ module instead.
 
 #include "Python.h"
 #include "pycore_pyatomic_ft_wrappers.h"
+#include "pycore_simd.h"          // _Py_SIMD.csv.field_scan
 
 #include <stddef.h>               // offsetof()
 #include <stdbool.h>
@@ -726,6 +727,137 @@ parse_add_char(ReaderObj *self, _csvstate *module_state, Py_UCS4 c)
     return 0;
 }
 
+
+/* SIMD fast-forward helper: bulk-add a run of `n` chars from the input
+ * line into the field buffer, widening from the source PyUnicode kind
+ * to the field buffer's Py_UCS4.
+ *
+ * The caller guarantees that none of the n chars need state-machine
+ * attention (the SIMD scan returned the offset of the first one that
+ * does, so [pos, pos+n) is safe to bulk-append). */
+static int
+parse_bulk_add(ReaderObj *self, _csvstate *module_state,
+               const void *data, int kind, Py_ssize_t pos, Py_ssize_t n)
+{
+    Py_ssize_t field_limit = FT_ATOMIC_LOAD_SSIZE_RELAXED(module_state->field_limit);
+    if (n > field_limit - self->field_len) {
+        PyErr_Format(module_state->error_obj,
+                     "field larger than field limit (%zd)", field_limit);
+        return -1;
+    }
+    while (self->field_len + n > self->field_size) {
+        if (!parse_grow_buff(self)) return -1;
+    }
+    Py_UCS4 *dst = self->field + self->field_len;
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *src = (const Py_UCS1 *)data + pos;
+        for (Py_ssize_t i = 0; i < n; i++) dst[i] = src[i];
+    }
+    else if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *src = (const Py_UCS2 *)data + pos;
+        for (Py_ssize_t i = 0; i < n; i++) dst[i] = src[i];
+    }
+    else {
+        memcpy(dst, (const Py_UCS4 *)data + pos,
+               (size_t)n * sizeof(Py_UCS4));
+    }
+    self->field_len += n;
+    return 0;
+}
+
+
+/* SIMD fast-forward: when the parser is in IN_FIELD or IN_QUOTED_FIELD,
+ * the next char-at-a-time loop iteration would just add the char to the
+ * field unless it's a state-changing char (delim/escape/newline for
+ * IN_FIELD; quote/escape for IN_QUOTED_FIELD).  Skip the per-char loop
+ * by SIMD-scanning for the next such char and bulk-adding the safe
+ * prefix.
+ *
+ * The dialect chars (delim/quote/escape) are stored as Py_UCS4 and may
+ * exceed the input's kind range — if so we fall back to scalar (return
+ * 0) since SIMD comparison would silently drop the high bits and could
+ * spuriously match. */
+static int
+parse_simd_fast_forward(ReaderObj *self, _csvstate *module_state,
+                        const void *data, int kind,
+                        Py_ssize_t *pos_ptr, Py_ssize_t linelen)
+{
+    DialectObj *dialect = self->dialect;
+    Py_ssize_t pos = *pos_ptr;
+    Py_ssize_t remaining = linelen - pos;
+    /* Tiny-input gate: SIMD setup (function call + dispatch + vector
+     * setup) is ~15 ns; per-char scalar is ~5 ns.  For very short
+     * remaining, the SIMD kernel falls into its own scalar tail anyway,
+     * so we save by just calling parse_process_char directly. */
+    if (remaining < 16) return 0;
+
+    Py_UCS4 delim = dialect->delimiter;
+    Py_UCS4 quote = dialect->quotechar;
+    Py_UCS4 escape = dialect->escapechar;
+    int has_escape = (escape != (Py_UCS4)-1);
+
+    /* Range check: every relevant dialect char must fit in the input
+     * kind's max value.  '\n' and '\r' always fit. */
+    Py_UCS4 kind_max = (kind == PyUnicode_1BYTE_KIND) ? 0xFFu
+                     : (kind == PyUnicode_2BYTE_KIND) ? 0xFFFFu
+                     : 0xFFFFFFFFu;
+
+    Py_ssize_t off;
+    if (self->state == IN_FIELD) {
+        if (delim > kind_max) return 0;
+        if (has_escape && escape > kind_max) {
+            /* Treat as no-escape: a Py_UCS4 escape that doesn't fit in
+             * the input kind can never match any input char. */
+            has_escape = 0;
+        }
+        if (kind == PyUnicode_1BYTE_KIND) {
+            off = _Py_SIMD.csv.field_scan(
+                (const uint8_t *)data + pos, remaining,
+                (uint8_t)delim, (uint8_t)escape, has_escape);
+        }
+        else if (kind == PyUnicode_2BYTE_KIND) {
+            off = _Py_SIMD.csv.field_scan_ucs2(
+                (const uint16_t *)data + pos, remaining,
+                (uint16_t)delim, (uint16_t)escape, has_escape);
+        }
+        else {
+            off = _Py_SIMD.csv.field_scan_ucs4(
+                (const uint32_t *)data + pos, remaining,
+                (uint32_t)delim, (uint32_t)escape, has_escape);
+        }
+    }
+    else if (self->state == IN_QUOTED_FIELD) {
+        if (quote > kind_max || dialect->quoting == QUOTE_NONE) return 0;
+        if (has_escape && escape > kind_max) has_escape = 0;
+        if (kind == PyUnicode_1BYTE_KIND) {
+            off = _Py_SIMD.csv.quoted_field_scan(
+                (const uint8_t *)data + pos, remaining,
+                (uint8_t)quote, (uint8_t)escape, has_escape);
+        }
+        else if (kind == PyUnicode_2BYTE_KIND) {
+            off = _Py_SIMD.csv.quoted_field_scan_ucs2(
+                (const uint16_t *)data + pos, remaining,
+                (uint16_t)quote, (uint16_t)escape, has_escape);
+        }
+        else {
+            off = _Py_SIMD.csv.quoted_field_scan_ucs4(
+                (const uint32_t *)data + pos, remaining,
+                (uint32_t)quote, (uint32_t)escape, has_escape);
+        }
+    }
+    else {
+        return 0;
+    }
+
+    if (off > 0) {
+        if (parse_bulk_add(self, module_state, data, kind, pos, off) < 0) {
+            return -1;
+        }
+        *pos_ptr = pos + off;
+    }
+    return 0;
+}
+
 static int
 parse_process_char(ReaderObj *self, _csvstate *module_state, Py_UCS4 c)
 {
@@ -976,7 +1108,18 @@ Reader_iternext_lock_held(PyObject *op)
         data = PyUnicode_DATA(lineobj);
         pos = 0;
         linelen = PyUnicode_GET_LENGTH(lineobj);
-        while (linelen--) {
+        while (pos < linelen) {
+            /* SIMD fast-forward in IN_FIELD / IN_QUOTED_FIELD states:
+             * skip past a run of non-special chars in one shot, bulk-
+             * adding them to the field buffer. */
+            if (self->state == IN_FIELD || self->state == IN_QUOTED_FIELD) {
+                if (parse_simd_fast_forward(self, module_state,
+                                            data, kind, &pos, linelen) < 0) {
+                    Py_DECREF(lineobj);
+                    goto err;
+                }
+                if (pos >= linelen) break;
+            }
             c = PyUnicode_READ(kind, data, pos);
             if (parse_process_char(self, module_state, c) < 0) {
                 Py_DECREF(lineobj);

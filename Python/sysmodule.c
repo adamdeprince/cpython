@@ -34,6 +34,7 @@ Data members:
 #include "pycore_pymem.h"         // _PyMem_DefaultRawFree()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_pystats.h"       // _Py_PrintSpecializationStats()
+#include "pycore_simd.h"          // _Py_SIMD dispatch table
 #include "pycore_structseq.h"     // _PyStructSequence_InitBuiltinWithFlags()
 #include "pycore_sysmodule.h"     // export _PySys_GetSizeOf()
 #include "pycore_unicodeobject.h" // _PyUnicode_InternImmortal()
@@ -1539,6 +1540,88 @@ PyDoc_STRVAR(hash_info_doc,
 \n\
 A named tuple providing parameters used for computing\n\
 hashes. The attributes are read only.");
+
+/* sys.simd_info — runtime SIMD backend dispatch state. */
+PyDoc_STRVAR(simd_info_doc,
+"sys.simd_info\n\
+\n\
+A named tuple describing the SIMD dispatch backend selected for hot-path\n\
+kernels.  The attributes are read only.");
+
+static PyStructSequence_Field simd_info_fields[] = {
+    {"selected", "name of the currently active SIMD backend (e.g. "
+                 "'x86_avx512bwvl', 'generic'); see -X simd= and PYTHONSIMD"},
+    {"available", "tuple of (name, compiled, available) for every backend "
+                  "the dispatcher knows about"},
+    {NULL, NULL}
+};
+
+static PyStructSequence_Desc simd_info_desc = {
+    "sys.simd_info",
+    simd_info_doc,
+    simd_info_fields,
+    2,
+};
+
+static PyTypeObject Simd_InfoType;
+
+static PyObject *
+get_simd_info(void)
+{
+    /* Build the (name, compiled, available) catalogue.  The set of known
+     * backends is duplicated here from Python/simd_dispatch.c — keep in
+     * sync.  A future cleanup could expose an iteration API instead. */
+    static const Py_SIMDKind known[] = {
+        Py_SIMD_GENERIC,
+        Py_SIMD_X86_SSE2,
+        Py_SIMD_X86_SSE41,
+        Py_SIMD_X86_AVX,
+        Py_SIMD_X86_AVX2,
+        Py_SIMD_X86_AVX512F,
+        Py_SIMD_X86_AVX512BWVL,
+        Py_SIMD_X86_AVX512VBMI,
+        Py_SIMD_AARCH64_NEON,
+        Py_SIMD_AARCH64_SVE,
+        Py_SIMD_AARCH64_SVE2,
+        Py_SIMD_PPC64_VSX,
+        Py_SIMD_RISCV_RVV,
+        Py_SIMD_LOONGARCH_LSX,
+        Py_SIMD_LOONGARCH_LASX,
+    };
+    const size_t nknown = sizeof(known) / sizeof(known[0]);
+
+    PyObject *available = PyTuple_New((Py_ssize_t)nknown);
+    if (available == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < nknown; i++) {
+        Py_SIMDKind k = known[i];
+        PyObject *row = Py_BuildValue("(sOO)",
+            _PySimd_KindName(k),
+            _PySimd_IsCompiled(k) ? Py_True : Py_False,
+            _PySimd_IsAvailable(k) ? Py_True : Py_False);
+        if (row == NULL) {
+            Py_DECREF(available);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(available, (Py_ssize_t)i, row);
+    }
+
+    PyObject *info = PyStructSequence_New(&Simd_InfoType);
+    if (info == NULL) {
+        Py_DECREF(available);
+        return NULL;
+    }
+    PyObject *selected = PyUnicode_FromString(_PySimd_KindName(_Py_SIMD.selected));
+    if (selected == NULL) {
+        Py_DECREF(available);
+        Py_DECREF(info);
+        return NULL;
+    }
+    PyStructSequence_SET_ITEM(info, 0, selected);
+    PyStructSequence_SET_ITEM(info, 1, available);
+    return info;
+}
 
 static PyStructSequence_Field hash_info_fields[] = {
     {"width", "width of the type used for hashing, in bits"},
@@ -3855,6 +3938,13 @@ _PySys_InitCore(PyThreadState *tstate, PyObject *sysdict)
         goto type_init_failed;
     }
     SET_SYS("hash_info", get_hash_info(tstate));
+    /* initialize simd_info */
+    if (_PyStructSequence_InitBuiltin(interp, &Simd_InfoType,
+                                      &simd_info_desc) < 0)
+    {
+        goto type_init_failed;
+    }
+    SET_SYS("simd_info", get_simd_info());
     SET_SYS("maxunicode", PyLong_FromLong(0x10FFFF));
     SET_SYS("builtin_module_names", list_builtin_module_names());
     SET_SYS("stdlib_module_names", list_stdlib_module_names());
@@ -4215,6 +4305,7 @@ _PySys_FiniTypes(PyInterpreterState *interp)
     _PyStructSequence_FiniBuiltin(interp, &WindowsVersionType);
 #endif
     _PyStructSequence_FiniBuiltin(interp, &Hash_InfoType);
+    _PyStructSequence_FiniBuiltin(interp, &Simd_InfoType);
     _PyStructSequence_FiniBuiltin(interp, &AsyncGenHooksType);
 #ifdef __EMSCRIPTEN__
     if (_Py_IsMainInterpreter(interp)) {
